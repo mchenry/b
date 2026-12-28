@@ -1,0 +1,85 @@
+# The character's name, used in the persona and the menu.
+name: Blorp
+
+# How often a remark is pure nonsense (the rest contain one real suggestion).
+absurdity: 0.8
+
+# How often it says one of your lines from my_lines.md, word for word. Lines you
+# wrote for a particular situation are used three times as often as this.
+own_lines: 0.15
+
+# Where to get weather for: auto = macOS Location Services, or name a city such
+# as "Urbana, Illinois". Empty = weather off. Only the city, or the position
+# rounded to about 10 km, is sent to open-meteo.com (no account or key).
+location: auto
+
+# Same shape as docent's voice block.
+voice:
+  enabled: true
+  id: D41UTG4cBy6wlF60WhKp            # "B" in the ElevenLabs account
+  model: eleven_v4_turbo              # performs [emotion] tags
+  output_format: mp3_44100_128
+  volume: 0.7                         # 0 to 1
+
+# Lumen model that writes the lines.
+chat_model: gemma-4-31b-it
+
+timing:                               # minutes
+  min_gap: 4                          # never speak more often than this
+  chatter_min: 10                     # with nothing going on, pipe up after a
+  chatter_max: 25                     #   random wait in this range
+  snooze: 30                          # how long a pop lasts
+  long_haul: 60                       # same app this long = suggest a break
+
+# Press this in any app to make it do something. While the bubble is running, no
+# other app receives this shortcut, so cmd+b will not make text bold. Others to
+# try: ctrl+cmd+b, option+cmd+b. Empty = no shortcut.
+hotkey: cmd+b
+
+floating:                             # silent wandering around the screen
+  enabled: true
+  every: [8, 20]                      # minutes between floats, picked at random
+  seconds: 45                         # how long each one lasts
+  rest_on_screen: false               # false = hide, appearing only to float or talk
+  chase_chance: 0.35                  # how often an outing hunts the mouse pointer
+                                      #   instead; 0 = never
+  chase_seconds: 15                   # how long before he gives up
+  split_chance: 0.2                   # how often he bursts into little bubbles
+                                      #   instead; 0 = never
+  split_count: 7                      # how many bubbles, counting him (2 to 13)
+  split_seconds: 25                   # how long before they rejoin
+  lick_chance: 0.2                    # how often he licks the screen instead;
+                                      #   0 = never. Whatever is left over from
+                                      #   the three chances is a plain float
+  smear_seconds: 45                   # how long the mess stays unless you wipe it
+
+quiet:
+  when_mic_in_use: true               # stay silent during calls and recording
+  hours: [23, 7]                      # no talking from 23:00 to 07:00; [] = never quiet
+
+senses:                               # set any to false to turn it off
+  app: true
+  window_title: true
+  time: true
+  weather: true
+  battery: true
+  activity: true                      # idle time, app switching, time in app
+  notifications: true                 # which app sent one, never its text
+  special_days: true                  # holidays and odd days such as Pi Day
+  sky: true                           # moon phase, sunrise and sunset
+  pointer: true                       # whether the pointer is still, moving or frantic
+  song: true                          # what Music or Spotify is playing
+  computer: true                      # open app count, days since restart
+  app_visits: true                    # how often you open each app, kept a week
+
+# Apps whose window titles are never read (the app name is still used).
+private_titles: [Messages, Mail, Microsoft Outlook, Microsoft Teams, Slack,
+                 Signal, WhatsApp, FaceTime, Notes, Health, Zoom, zoom.us]
+
+# Apps that are never mentioned at all.
+ignore_apps: [1Password, Bitwarden, LastPass, KeePassXC, Dashlane, Passwords,
+              Keychain Access, loginwindow]
+
+# A title containing any of these is dropped.
+private_words: [private browsing, incognito, inprivate, password, bank, medical,
+                patient, salary, payroll, confidential, ssn]
