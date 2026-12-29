@@ -178,6 +178,7 @@ class Senses:
         self.seen_banners = set()
         self.known_apps = self._installed_apps()
         self.pointer_at, self.pointer_moves = None, deque(maxlen=15)
+        self.key_counts = deque(maxlen=15)
         self.check_now = threading.Event()
         self.locator = None
         if (self.on.get("weather", True)
@@ -316,6 +317,17 @@ class Senses:
         return ("sitting perfectly still" if average < 3 else
                 "wandering about" if average < 350 else "racing around wildly")
 
+    def typing_mood(self):
+        """How fast keys are being pressed. macOS supplies a running count of key
+        presses; which keys they were is not available here."""
+        self.key_counts.append((time.time(), Quartz.CGEventSourceCounterForEventType(
+            Quartz.kCGEventSourceStateHIDSystemState, Quartz.kCGEventKeyDown)))
+        (t0, n0), (t1, n1) = self.key_counts[0], self.key_counts[-1]
+        if t1 - t0 < 20:
+            return None
+        rate = (n1 - n0) / (t1 - t0)
+        return ("furiously" if rate >= 5 else "steadily" if rate > 0.3 else "not at all")
+
     def look(self):
         """Update the app timers and return the facts allowed by config."""
         now = time.time()
@@ -356,6 +368,9 @@ class Senses:
         pointer = self.pointer_mood() if self.on.get("pointer", True) else None
         if pointer:
             facts["mouse_pointer"] = pointer
+        typing = self.typing_mood() if self.on.get("typing", True) else None
+        if typing:
+            facts["typing"] = typing
         if self.songs and self.songs.song:
             facts["song_playing"] = self.songs.song
         if self.on.get("computer", True):

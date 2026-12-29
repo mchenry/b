@@ -6,3 +6,6 @@ about_me.md
 my_lines.md
 *.log
 .DS_Store
+*.app/
+.running
+bubble.log

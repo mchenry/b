@@ -7,6 +7,7 @@
   ./run.sh --draw out.png      render the character to a file
 """
 import argparse
+import fcntl
 import json
 import math
 import os
@@ -22,24 +23,28 @@ from AppKit import (
     NSAlert, NSApplication, NSApplicationActivationPolicyAccessory,
     NSAttributedString,
     NSBackingStoreBuffered, NSBezierPath, NSBitmapImageFileTypePNG, NSColor,
+    NSDragOperationCopy, NSDragOperationNone,
     NSEvent, NSFloatingWindowLevel, NSFont, NSFontAttributeName,
     NSForegroundColorAttributeName, NSGradient, NSGraphicsContext, NSMenu,
-    NSMenuItem, NSPanel,
+    NSMenuItem, NSPanel, NSPasteboard, NSPasteboardNameDrag, NSPasteboardTypeFileURL,
     NSScreen, NSStatusBar, NSStringDrawingUsesLineFragmentOrigin,
-    NSVariableStatusItemLength, NSView, NSWindowCollectionBehaviorCanJoinAllSpaces,
+    NSTextField, NSVariableStatusItemLength, NSView, NSWindowCollectionBehaviorCanJoinAllSpaces,
     NSWindowCollectionBehaviorFullScreenAuxiliary,
-    NSWindowStyleMaskBorderless, NSWindowStyleMaskNonactivatingPanel)
+    NSWindowStyleMaskBorderless, NSWindowStyleMaskNonactivatingPanel, NSWorkspace)
 from Foundation import (
     NSAffineTransform, NSDate, NSMakePoint, NSMakeRect, NSMakeSize, NSObject,
-    NSRunLoop, NSTimer)
+    NSRunLoop, NSRunLoopCommonModes, NSTimer, NSURL)
 from PyObjCTools import AppHelper
 
 from brain import EVENTS, HERE, Triggers, Writer
 from drift import Chase, Drift, Lick
-from hotkey import HotKey
+from happenings import Diary, MacWatcher, screen_kept_awake
+from hotkey import HotKeys
 from memory import Memory
-from senses import Senses, mic_in_use
+from play import Peek, Perch, Petting, Throw, front_window, window_frame
+from senses import Senses, clean_title, mic_in_use
 from smear import Smear
+from talk import Ear, parse_reminder
 from voice import Voice, strip_tags
 
 WIDTH, HEIGHT = 300, 330
@@ -73,10 +78,17 @@ class BubbleView(NSView):
             self.gaze = None                 # direction to look while hunting
             self.hunger = 0.0                # 0 to 1: mouth opens near the prey
             self.chewing = 0.0               # seconds of chewing left
+            self.show_text = True            # draw the speech balloon
             self.cx, self.cy = CX, CY
             self.scale = self.scale_to = 1.0
             self.shaking = False             # about to burst
             self.tongue = self.tongue_to = 0.0       # 0 in, 1 fully out
+            self.settled = False             # sitting on something, so no bobbing
+            self.dozing = False
+            self.listening = False           # the microphone is open
+            self.bliss = 0.0                 # seconds of happy closed eyes left
+            self.force_text = False          # a message that must be seen
+            self.path = []                   # recent (time, x, y) while dragged
         return self
 
     def drawRect_(self, _):
@@ -84,7 +96,8 @@ class BubbleView(NSView):
             self.draw_pop()
             return
         x, y = self.cx, self.cy + (
-            6 * self.scale * math.sin(self.t * 1.6) * (1 - self.tongue))
+            6 * self.scale * math.sin(self.t * (0.8 if self.dozing else 1.6))
+            * (0 if self.settled else 1 - self.tongue))
         if self.shaking:
             x, y = x + random.uniform(-4, 4), y + random.uniform(-3, 3)
         jiggle = 1.5 * math.sin(self.t * 2.3)
@@ -111,8 +124,31 @@ class BubbleView(NSView):
             self.draw_tongue()
         self.draw_eyes()
         NSGraphicsContext.restoreGraphicsState()
-        if self.text:
+        if self.dozing:
+            self.draw_snores(x, y)
+        if self.listening:
+            self.draw_listening(x, y)
+        if self.text and (self.show_text or self.force_text):
             self.draw_balloon()
+
+    @objc.python_method
+    def draw_snores(self, x, y):
+        for i in range(3):
+            p = (self.t * 0.28 + i / 3) % 1
+            NSAttributedString.alloc().initWithString_attributes_("Z", {
+                NSFontAttributeName: NSFont.boldSystemFontOfSize_(11 + 13 * p),
+                NSForegroundColorAttributeName: color(
+                    122, 126, 200, math.sin(math.pi * p))
+            }).drawAtPoint_((x + 22 + 26 * p + 4 * math.sin(p * 9), y + 34 + 62 * p))
+
+    @objc.python_method
+    def draw_listening(self, x, y):
+        """A pulsing red ring whenever the microphone is open."""
+        ring = R + 7 + 3 * math.sin(self.t * 6)
+        circle = oval(x, y, ring, ring)
+        circle.setLineWidth_(3)
+        color(235, 70, 80, 0.9).setStroke()
+        circle.stroke()
 
     @objc.python_method
     def draw_pop(self):
@@ -154,6 +190,9 @@ class BubbleView(NSView):
         look, up = 2 * math.sin(self.t * 0.7), 0
         if self.gaze:
             blink, look, up = False, 5 * self.gaze[0], 4 * self.gaze[1]
+        happy = self.bliss > 0 and not self.dozing
+        blink = blink or self.dozing or happy
+        curve = 6 if happy else -4                     # ^ ^ rather than u u
         for ex, ey, size in ((-27, 12, 9.5), (25, 11, 7.5)):     # mismatched
             ex, ey = ex + look, ey + up
             if blink:
@@ -161,7 +200,7 @@ class BubbleView(NSView):
                 lid = NSBezierPath.bezierPath()
                 lid.moveToPoint_((ex - size, ey + 1))
                 lid.curveToPoint_controlPoint1_controlPoint2_(
-                    (ex + size, ey + 1), (ex - 4, ey - 4), (ex + 4, ey - 4))
+                    (ex + size, ey + 1), (ex - 4, ey + curve), (ex + 4, ey + curve))
                 lid.setLineWidth_(2.5)
                 lid.stroke()
                 continue
@@ -261,6 +300,7 @@ class BubbleView(NSView):
     def mouseDown_(self, _):
         start, origin = NSEvent.mouseLocation(), self.window().frame().origin
         self.drag = (start.x, start.y, origin.x, origin.y, False)
+        self.path = [(time.time(), start.x, start.y)]
 
     def mouseDragged_(self, _):
         if self.drag:
@@ -268,6 +308,7 @@ class BubbleView(NSView):
             p = NSEvent.mouseLocation()
             moved = moved or math.hypot(p.x - sx, p.y - sy) > 4
             self.drag = (sx, sy, ox, oy, moved)
+            self.path = self.path[-20:] + [(time.time(), p.x, p.y)]
             if moved:
                 self.window().setFrameOrigin_((ox + p.x - sx, oy + p.y - sy))
 
@@ -276,18 +317,60 @@ class BubbleView(NSView):
         if not drag or not self.owner:
             return
         if drag[4]:
-            self.owner.settle_here()
+            vx, vy = self.flick()
+            if math.hypot(vx, vy) > 700 and hasattr(self.owner, "thrown"):
+                self.owner.thrown((vx, vy))
+            else:
+                self.owner.settle_here()
+        elif hasattr(self.owner, "clicked"):
+            self.owner.clicked()
         else:
             self.owner.snooze_(None)
+
+    @objc.python_method
+    def flick(self):
+        """Speed of the hand over the last tenth of a second."""
+        now = time.time()
+        recent = [p for p in self.path if now - p[0] < 0.12]
+        if len(recent) < 2:
+            return 0.0, 0.0
+        span = max(0.02, recent[-1][0] - recent[0][0])
+        return ((recent[-1][1] - recent[0][1]) / span,
+                (recent[-1][2] - recent[0][2]) / span)
+
+    # Files dropped on him. Only their names are read; the files stay put.
+    def draggingEntered_(self, info):
+        return self.draggingUpdated_(info)
+
+    def draggingUpdated_(self, info):
+        p = info.draggingLocation()
+        near = math.dist((p.x, p.y), (self.cx, self.cy)) < R + 45
+        return (NSDragOperationCopy if near and hasattr(self.owner, "feed")
+                else NSDragOperationNone)
+
+    def performDragOperation_(self, info):
+        urls = info.draggingPasteboard().readObjectsForClasses_options_([NSURL], None)
+        names = [str(u.lastPathComponent()) for u in urls or [] if u.isFileURL()]
+        if names:
+            self.owner.feed(names)
+        return bool(names)
 
     def rightMouseDown_(self, event):
         if self.owner:
             NSMenu.popUpContextMenu_withEvent_forView_(self.owner.menu, event, self)
 
 
+class FreePanel(NSPanel):
+    """macOS normally keeps windows below the menu bar. His has empty space above
+    him for the balloon, so that would stop him reaching the top of the screen."""
+
+    def constrainFrameRect_toScreen_(self, frame, _screen):
+        return frame
+
+
 def make_panel(frame, view):
     """A see-through window that floats above everything on every desktop."""
-    panel = NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
+    panel = FreePanel.alloc().initWithContentRect_styleMask_backing_defer_(
         frame, NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel,
         NSBackingStoreBuffered, False)
     panel.setOpaque_(False)
@@ -381,6 +464,13 @@ class Bubble(NSObject):
         self.split_at = self.rejoin_at = None
         self.lick, self.smear, self.smears = None, None, []
         self.summoned_until = 0
+        self.game = None                               # Throw, Perch or Peek
+        self.petting, self.petted_at = Petting(), 0
+        self.begging, self.begging_until = False, 0    # wants the file being dragged
+        self.button_down, self.drag_count = False, 0
+        self.playing = config.get("play") or {}
+        self.watcher, self.diary = MacWatcher(), Diary(config)
+        self.ear, self.chat = Ear(), []
         self.floating = config.get("floating") or {}
         self.plan_float()
 
@@ -389,20 +479,28 @@ class Bubble(NSObject):
                            area.origin.y + 10, WIDTH, HEIGHT)
         self.view = BubbleView.alloc().initWithFrame_(NSMakeRect(0, 0, WIDTH, HEIGHT))
         self.view.owner = self
+        self.view.show_text = bool(config.get("text_bubbles", True))
+        self.view.registerForDraggedTypes_([NSPasteboardTypeFileURL])
         self.panel = make_panel(frame, self.view)
 
         self.build_menu(config.get("name", "Blorp"))
         self.home = (frame.origin.x, frame.origin.y)
         self.panel.orderFrontRegardless()
         for interval, action in ((1 / FPS, "animate:"), (2.0, "sense:")):
-            NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+            timer = NSTimer.timerWithTimeInterval_target_selector_userInfo_repeats_(
                 interval, self, action, None, True)
-        self.hotkey = None
-        if config.get("hotkey"):
-            try:
-                self.hotkey = HotKey(config["hotkey"], self.do_something)
-            except (OSError, ValueError) as e:
-                print(f"no keyboard shortcut: {e}", file=sys.stderr)
+            # Common modes keep him moving while a menu or window is open.
+            NSRunLoop.currentRunLoop().addTimer_forMode_(timer, NSRunLoopCommonModes)
+        self.hotkeys = None
+        for combo, press, release in (
+                (config.get("hotkey"), self.do_something, None),
+                (config.get("talk_hotkey"), self.talk_pressed, self.talk_released)):
+            if combo:
+                try:
+                    self.hotkeys = self.hotkeys or HotKeys()
+                    self.hotkeys.add(combo, press, release)
+                except (OSError, ValueError) as e:
+                    print(f"no keyboard shortcut: {e}", file=sys.stderr)
         self.speak("hello")
 
     @objc.python_method
@@ -416,17 +514,24 @@ class Bubble(NSObject):
             self.menu.addItem_(item)
             return item
         add("Say something", "poke:")
+        add("Talk to him…", "ask:")
         add("Float around", "float:")
         add("Chase my pointer", "chase:")
         add("Split into little bubbles", "split:")
         add("Lick the screen", "lick:")
+        add("Sit on a window", "perch:")
+        add("Hide and seek", "hide:")
+        add("Come and be fed", "snack:")
         add("Wipe the screen clean", "clean:")
         self.snooze_item = add("Pop (snooze)", "snooze:")
         self.mute_item = add("Mute voice", "mute:")
         self.mute_item.setState_(int(self.muted))
+        self.text_item = add("Show text bubbles", "text:")
+        self.text_item.setState_(int(self.view.show_text))
         self.menu.addItem_(NSMenuItem.separatorItem())
         add("What can you see?", "show:")
         add("What do you remember?", "recall:")
+        add("Cancel all reminders", "unremind:")
         add("Allow window titles and notifications…", "permit:")
         self.menu.addItem_(NSMenuItem.separatorItem())
         add(f"Quit {name}", "quit:")
@@ -439,6 +544,7 @@ class Bubble(NSObject):
     def animate_(self, _):
         v = self.view
         if not self.asleep_until:
+            self.watch_for_snacks()
             self.fade()
         if self.smears:                                # these outlast his visits
             self.tend_smears()
@@ -454,6 +560,12 @@ class Bubble(NSObject):
             for mini in self.minis:                    # they burst along with him
                 mini.step(1 / FPS, False)
         v.chewing = max(0.0, v.chewing - 1 / FPS)
+        v.bliss = max(0.0, v.bliss - 1 / FPS)
+        if v.pop is None and not v.drag:
+            if self.game:
+                self.tend_game()
+            if not self.game or v.settled:
+                self.feel_petting()
         if self.chase and v.pop is None:
             self.hunt()
         elif self.see_through and self.pointer_distance() > R + 25:
@@ -475,7 +587,8 @@ class Bubble(NSObject):
                 return
         if self.clear_at and time.time() > self.clear_at:
             v.text, self.clear_at = "", None
-        v.setNeedsDisplay_(True)
+        if not v.dozing or int(v.t * FPS) % 3 == 0:    # snoring needs few frames
+            v.setNeedsDisplay_(True)
 
     def sense_(self, _):
         previous = self.facts.get("app")
@@ -486,13 +599,17 @@ class Bubble(NSObject):
                 self.memory.visit(app)
             self.facts.update(self.memory.visit_facts(app))
         notification = self.senses.new_notification()
+        happening = (self.watcher.look() if self.playing.get("react_to_mac", True)
+                     else None)
+        if self.tell_notices():
+            return
         if self.asleep_until:
             if time.time() < self.asleep_until:
                 return
             self.wake()
-        if (self.next_float and time.time() > self.next_float and not self.drift
-                and not self.chase and not self.splitting() and not self.lick
-                and self.senses.idle_seconds() < 300 and not self.on_a_call()):
+        self.tend_nap()
+        if (self.next_float and time.time() > self.next_float
+                and not self.occupied() and self.senses.idle_seconds() < 300 and not self.on_a_call()):
             start, roll = self.start_float, random.random()
             if self.triggers.may_speak() and not self.busy:
                 for chance, antic in self.antics():
@@ -502,6 +619,11 @@ class Bubble(NSObject):
                     roll -= chance
             start()
         if self.busy:
+            return
+        if (happening and time.time() - self.triggers.last_spoke > 45
+                and not self.triggers.quiet_now() and not self.on_a_call()):
+            self.summoned_until = time.time() + 10
+            self.speak(*happening)
             return
         event = self.triggers.check(self.facts, self.senses.idle_seconds(),
                                     notification)
@@ -514,7 +636,286 @@ class Bubble(NSObject):
         f = self.floating
         return ((f.get("chase_chance", 0.35), self.start_chase),
                 (f.get("split_chance", 0.2), self.start_split),
-                (f.get("lick_chance", 0.2), self.start_lick))
+                (f.get("lick_chance", 0.2), self.start_lick),
+                (f.get("perch_chance", 0.2), self.start_perch),
+                (f.get("hide_chance", 0.1), self.start_hide))
+
+    @objc.python_method
+    def occupied(self):
+        return bool(self.drift or self.chase or self.lick or self.game
+                    or self.begging or self.view.listening or self.splitting())
+
+    # -- games: throwing, sitting on windows, hide and seek --
+    @objc.python_method
+    def stop_game(self):
+        """End whatever he was doing by himself, so something new can start."""
+        self.game, self.begging, self.begging_until = None, False, 0
+        self.view.settled = self.view.dozing = False
+        self.view.gaze, self.view.hunger = None, 0.0
+
+    @objc.python_method
+    def edges(self, inset=0):
+        f = (self.panel.screen() or NSScreen.mainScreen()).visibleFrame()
+        return (f.origin.x + inset, f.origin.y + inset,
+                f.origin.x + f.size.width - inset, f.origin.y + f.size.height - inset)
+
+    @objc.python_method
+    def move_center(self, x, y):
+        self.panel.setFrameOrigin_((x - CX, y - CY))
+
+    @objc.python_method
+    def come_inside(self):
+        """Go home, or just far enough in for the whole balloon to show."""
+        origin, box = self.panel.frame().origin, self.roaming_box()
+        home = self.home if self.rests() else (
+            min(max(origin.x, box[0]), box[2]), min(max(origin.y, box[1]), box[3]))
+        self.drift = Drift((origin.x, origin.y), box, 0, home)
+
+    @objc.python_method
+    def remark(self, event, detail=None):
+        """Speak about a game, unless it is a quiet hour."""
+        if not self.triggers.quiet_now():
+            self.summoned_until = time.time() + 10
+            self.speak(event, detail)
+
+    @objc.python_method
+    def thrown(self, velocity):
+        self.stop_chase()
+        self.stop_lick()
+        self.stop_game()
+        self.drift = None
+        self.game = Throw(self.center(), velocity, self.edges(R))
+
+    @objc.python_method
+    def start_perch(self):
+        if self.splitting():
+            self.rejoin()
+            return
+        app = NSWorkspace.sharedWorkspace().frontmostApplication()
+        number = front_window(app.processIdentifier()) if app else None
+        self.start_float()                             # floats if nothing to sit on
+        if number is None:
+            return
+        self.drift = None
+        tall = NSScreen.screens()[0].frame().size.height
+        self.game = Perch(self.center(), lambda: window_frame(number, tall), R,
+                          self.edges()[3], self.floating.get("perch_seconds", 40))
+
+    @objc.python_method
+    def start_hide(self):
+        if self.splitting():
+            self.rejoin()
+            return
+        self.start_float()
+        self.drift = None
+        self.game = Peek(self.edges(), R)
+        self.move_center(self.game.x, self.game.y)
+
+    @objc.python_method
+    def tend_game(self):
+        """One animation step of whichever game is on."""
+        game, v = self.game, self.view
+        if isinstance(game, Peek):
+            p = NSEvent.mouseLocation()
+            game.pointer = p.x, p.y
+        self.move_center(*game.step(1 / FPS))
+        if isinstance(game, Perch):
+            v.settled = game.seated
+        if isinstance(game, Throw) and game.bumped:
+            v.scale = 0.84                             # squash, then spring back
+        if not game.done:
+            return
+        self.stop_game()
+        if isinstance(game, Throw):
+            self.come_inside()
+            if not game.fell:                          # he already spoke about that
+                self.remark("thrown", str(game.bounces))
+        elif isinstance(game, Peek):
+            self.come_inside()
+            self.remark("found" if game.found else "hide_won")
+        elif game.fell:
+            self.game = Throw(self.center(), (random.uniform(-160, 160), 120),
+                              self.edges(R))
+            self.game.fell = True
+            self.remark("fell")
+        else:
+            self.come_inside()
+
+    @objc.python_method
+    def clicked(self):
+        if isinstance(self.game, Peek):
+            self.game.find()
+        else:
+            self.snooze_(None)
+
+    # -- petting and feeding --
+    @objc.python_method
+    def feel_petting(self):
+        if (not self.playing.get("petting", True) or self.chase or self.see_through
+                or self.splitting() or self.view.dozing):
+            return
+        p = NSEvent.mouseLocation()
+        touch = self.petting.feel(1 / FPS, (p.x, p.y), self.pointer_distance(), R,
+                                  NSEvent.pressedMouseButtons() != 0)
+        if not touch:
+            return
+        self.view.bliss = 2.5
+        self.summoned_until = max(self.summoned_until, time.time() + 3)
+        if touch == "tickled":
+            self.view.scale = 0.88                     # a wriggle
+        if time.time() - self.petted_at > 25:
+            self.petted_at = time.time()
+            self.remark(touch)
+
+    @objc.python_method
+    def watch_for_snacks(self):
+        """Turn up, mouth open, when a file is being dragged. This sees only that
+        a file is on the move, not which one."""
+        v, now = self.view, time.time()
+        pressed = bool(NSEvent.pressedMouseButtons() & 1)
+        board = NSPasteboard.pasteboardWithName_(NSPasteboardNameDrag)
+        if pressed and not self.button_down:
+            self.drag_count = board.changeCount()
+        elif pressed and not v.drag and board.changeCount() != self.drag_count:
+            self.drag_count = board.changeCount()
+            if (NSPasteboardTypeFileURL in (board.types() or []) and not self.occupied()
+                    and not self.on_a_call()
+                    and random.random() < self.playing.get("come_for_files", 0.5)):
+                self.beg()
+        self.button_down = pressed
+        if not self.begging:
+            return
+        if not pressed and now > self.begging_until:
+            self.stop_game()
+            self.summoned_until = now + 1
+            return
+        p = NSEvent.mouseLocation()
+        x, y = self.center()
+        away = max(1.0, math.dist((x, y), (p.x, p.y)))
+        v.gaze = (p.x - x) / away, (p.y - y) / away
+        v.hunger = max(0.35, min(1.0, 1.3 - away / 260))
+
+    @objc.python_method
+    def beg(self, seconds=0):
+        """Wait near the pointer with an open mouth."""
+        self.stop_chase()
+        self.stop_lick()
+        self.stop_game()
+        self.drift = None
+        if not self.panel.isVisible():
+            p, box = NSEvent.mouseLocation(), self.roaming_box()
+            side = 190 if p.x < (box[0] + box[2] + WIDTH) / 2 else -190
+            self.panel.setFrameOrigin_((
+                min(max(p.x + side - CX, box[0]), box[2]),
+                min(max(p.y - CY, box[1]), box[3])))
+        self.let_clicks_through(False)
+        self.begging, self.begging_until = True, time.time() + seconds
+
+    @objc.python_method
+    def feed(self, names):
+        names = [clean_title("", n, self.config) or "a secret file" for n in names]
+        menu = ", ".join(names[:3])
+        if len(names) > 3:
+            menu += f" and {len(names) - 3} more"
+        self.stop_game()
+        self.view.chewing = 7.0
+        self.remark("fed", menu)
+
+    # -- naps --
+    @objc.python_method
+    def tend_nap(self):
+        """Doze when nobody is around, and wake with a start."""
+        away = self.senses.idle_seconds()
+        if self.view.dozing:
+            if away > 3600:
+                self.stop_game()                       # nobody is coming; fade away
+            elif away < 20:
+                self.stop_game()
+                self.view.scale = 1.14
+                self.summoned_until = time.time() + 4
+                if random.random() < 0.5 and not self.on_a_call():
+                    self.remark("startled")
+        elif (300 < away < 3600 and self.playing.get("nap", True) and not self.busy
+              and not self.occupied() and not self.on_a_call()
+              and not screen_kept_awake()):            # such as by a film
+            if not self.panel.isVisible():
+                self.panel.setFrameOrigin_(self.home)
+            self.view.dozing = True
+
+    # -- messages that matter: reminders and meetings --
+    @objc.python_method
+    def tell_notices(self):
+        if self.busy:
+            return False
+        reminder = self.memory.due_reminder()
+        if reminder:
+            what = reminder["what"]
+            if self.speak("reminder_due", what, urgent=True):
+                self.memory.drop_reminder(reminder)
+                return True
+        meeting = self.diary.look()
+        return bool(meeting and self.speak("meeting_soon", meeting, urgent=True))
+
+    # -- talking with him --
+    @objc.python_method
+    def talk_pressed(self):
+        """Hold to speak. A quick tap opens the typing window instead."""
+        self.held_since = time.time()
+        if self.on_a_call():                           # never record a call
+            return
+        try:
+            self.ear.open()
+        except Exception as e:
+            print(f"no microphone: {e}", file=sys.stderr)
+            return
+        if self.asleep_until:
+            self.wake()
+        self.view.listening = True
+
+    @objc.python_method
+    def talk_released(self):
+        held = time.time() - getattr(self, "held_since", 0)
+        self.view.listening = False
+        recording = self.ear.close()
+        self.summoned_until = time.time() + 12
+        if held < 0.4:
+            self.ask_(None)
+        elif recording:
+            threading.Thread(target=self.understand, args=(recording,),
+                             daemon=True).start()
+
+    @objc.python_method
+    def understand(self, recording):
+        try:
+            words = self.writer.transcribe(recording)
+        except Exception as e:
+            print(f"could not make out the words: {e}", file=sys.stderr)
+            return
+        if words:
+            AppHelper.callAfter(self.hear, words)
+
+    @objc.python_method
+    def hear(self, words):
+        """Respond to something said or typed."""
+        wish = parse_reminder(words)
+        if wish and wish[0]:
+            when, what = wish
+            self.memory.remind(when, what)
+            clock = time.strftime("%-I:%M %p", time.localtime(when))
+            if time.strftime("%j", time.localtime(when)) != time.strftime("%j"):
+                clock += time.strftime(" on %A", time.localtime(when))
+            self.speak("reminder_set", f"{what}, at {clock}", urgent=True)
+            return
+        if wish:
+            words += (" (You need a time for a reminder, and they gave none you "
+                      "understood. Ask them to say something like: remind me about "
+                      "the oven in 20 minutes.)")
+
+        def answer(facts):
+            line = self.writer.reply(words, facts, self.chat)
+            self.chat = self.chat[-5:] + [(words, line)]
+            return line
+        self.utter("reply", answer, urgent=True)
 
     # -- floating --
     @objc.python_method
@@ -537,6 +938,7 @@ class Bubble(NSObject):
             return
         self.stop_chase()
         self.stop_lick()
+        self.stop_game()
         self.plan_float()
         box = self.roaming_box()
         origin = self.panel.frame().origin
@@ -703,6 +1105,7 @@ class Bubble(NSObject):
             self.rejoin()
             return
         self.stop_lick()
+        self.stop_game()
         self.plan_float()
         self.drift = None
         p = NSEvent.mouseLocation()
@@ -739,11 +1142,7 @@ class Bubble(NSObject):
         self.stop_chase()
         if event == "pointer_caught":
             v.chewing = 7.0                        # until his remark is ready
-        # Carry the prize home, or just far enough in for the balloon to show.
-        origin, box = self.panel.frame().origin, self.roaming_box()
-        home = self.home if self.rests() else (
-            min(max(origin.x, box[0]), box[2]), min(max(origin.y, box[1]), box[3]))
-        self.drift = Drift((origin.x, origin.y), box, 0, home)
+        self.come_inside()                             # carrying the prize
         if not self.triggers.quiet_now():
             self.speak(event)
 
@@ -755,6 +1154,7 @@ class Bubble(NSObject):
     def settle_here(self):
         """Dropped by hand: this is home now."""
         self.stop_lick()
+        self.stop_game()
         origin = self.panel.frame().origin
         self.home, self.drift = (origin.x, origin.y), None
 
@@ -767,7 +1167,8 @@ class Bubble(NSObject):
         """Fade in or out; only matters when it doesn't rest on screen."""
         wanted = bool(self.rests() or self.drift or self.view.text or self.view.drag
                       or self.chase or self.view.chewing or self.splitting()
-                      or self.lick
+                      or self.lick or self.game or self.begging
+                      or self.view.dozing or self.view.listening
                       or time.time() < self.summoned_until)
         alpha = self.panel.alphaValue() if self.panel.isVisible() else 0.0
         if wanted and alpha < 1:
@@ -780,25 +1181,46 @@ class Bubble(NSObject):
 
     @objc.python_method
     def on_a_call(self):
-        return (self.config.get("quiet") or {}).get("when_mic_in_use", True) \
-            and mic_in_use()
+        return bool((self.config.get("quiet") or {}).get("when_mic_in_use", True)
+                    and self.ear.stream is None and mic_in_use())
 
     # -- speaking --
     @objc.python_method
-    def speak(self, event, detail=None):
-        if self.busy:
-            return
-        self.busy = True
-        self.triggers.spoke()
-        facts = self.facts or self.senses.look()
-        threading.Thread(target=self.work, args=(event, facts, detail),
-                         daemon=True).start()
+    def speak(self, event, detail=None, urgent=False):
+        """Remark on an event. True if he is going to."""
+        fallback = f"{detail}!" if urgent and detail else None
+        return self.utter(event, lambda facts: self.writer.write(event, facts, detail),
+                          fallback, urgent)
 
     @objc.python_method
-    def work(self, event, facts, detail):
+    def utter(self, label, compose, fallback=None, urgent=False):
+        """Say whatever `compose(facts)` returns. Urgent things wake him, and show
+        as text if they can't be heard."""
+        silent = self.muted and not self.view.show_text
+        if self.busy or (silent and not urgent):
+            return False                               # busy, or no way to say it
+        self.busy = True
+        if urgent:
+            if self.asleep_until:
+                self.wake()
+            self.summoned_until = time.time() + 15
+        self.triggers.spoke()
+        facts = self.facts or self.senses.look()
+        threading.Thread(target=self.work, args=(label, compose, facts, fallback, urgent),
+                         daemon=True).start()
+        return True
+
+    @objc.python_method
+    def work(self, label, compose, facts, fallback, urgent):
         """Off the main thread: write the line, voice it, play it."""
         try:
-            line = self.writer.write(event, facts, detail)
+            try:
+                line = compose(facts)
+            except Exception as e:
+                if not fallback:
+                    raise
+                print(f"writing failed, saying it plainly: {e}", file=sys.stderr)
+                line = fallback
             path = None
             if not self.muted and not self.on_a_call():
                 try:
@@ -810,18 +1232,22 @@ class Bubble(NSObject):
                     os.remove(path)
                 return
             words = strip_tags(line)
-            print(f"[{event}] {line}", flush=True)
-            AppHelper.callAfter(self.show_line, words, bool(path))
+            print(f"[{label}] {line}", flush=True)
+            AppHelper.callAfter(self.show_line, words, bool(path),
+                                label in ("reminder_due", "meeting_soon")
+                                or (urgent and not path))
             if path:
                 self.voice.play(path)
-            AppHelper.callAfter(self.line_done, 4 if path else 3 + len(words) / 14)
+            linger = 4 if path else 3 + len(words) / 14
+            AppHelper.callAfter(self.line_done, linger + (6 if urgent else 0))
         except Exception as e:
             print(f"could not speak: {e}", file=sys.stderr)
         finally:
             self.busy = False
 
     @objc.python_method
-    def show_line(self, words, talking):
+    def show_line(self, words, talking, force_text=False):
+        self.view.force_text = force_text
         self.view.text, self.view.talking, self.clear_at = words, talking, None
         self.view.chewing = 0.0
 
@@ -888,12 +1314,13 @@ class Bubble(NSObject):
         if self.asleep_until:
             self.wake()
             return
-        minutes = (self.config.get("timing") or {}).get("snooze", 30)
+        minutes = (self.config.get("timing") or {}).get("snooze", 5)
         self.asleep_until = time.time() + minutes * 60
         self.voice.stop()
         self.drift, self.summoned_until = None, 0
         self.stop_chase()
         self.clean_up()
+        self.stop_game()
         self.split_at, self.view.shaking = None, False
         for mini in self.minis:
             mini.snooze_(None)
@@ -907,6 +1334,55 @@ class Bubble(NSObject):
         self.mute_item.setState_(int(self.muted))
         if self.muted:
             self.voice.stop()
+
+    def text_(self, _):
+        self.view.show_text = not self.view.show_text
+        self.text_item.setState_(int(self.view.show_text))
+        self.view.setNeedsDisplay_(True)
+
+    def ask_(self, _):
+        """A small window for typing to him."""
+        name = self.config.get("name", "Blorp")
+        alert = NSAlert.alloc().init()
+        alert.setMessageText_(f"Say something to {name}")
+        alert.setInformativeText_("Ask anything, or try: remind me about the oven "
+                                  "in 20 minutes")
+        field = NSTextField.alloc().initWithFrame_(NSMakeRect(0, 0, 300, 24))
+        alert.setAccessoryView_(field)
+        alert.addButtonWithTitle_("Say it")
+        alert.addButtonWithTitle_("Never mind")
+        alert.window().setInitialFirstResponder_(field)
+        previous = NSWorkspace.sharedWorkspace().frontmostApplication()
+        NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+        said = alert.runModal() == 1000 and str(field.stringValue()).strip()
+        if previous:
+            previous.activateWithOptions_(0)           # back to what they were doing
+        if said:
+            if self.asleep_until:
+                self.wake()
+            self.summoned_until = time.time() + 12
+            self.hear(said[:500])
+
+    def perch_(self, _):
+        if self.asleep_until:
+            self.wake()
+        self.start_perch()
+
+    def hide_(self, _):
+        if self.asleep_until:
+            self.wake()
+        self.start_hide()
+
+    def snack_(self, _):
+        if self.asleep_until:
+            self.wake()
+        if self.splitting():
+            self.rejoin()
+        else:
+            self.beg(20)
+
+    def unremind_(self, _):
+        self.memory.drop_reminder()
 
     def show_(self, _):
         self.dialog("What I can see right now", self.describe_facts())
@@ -985,6 +1461,11 @@ def main():
         voice = Voice(config)
         voice.play(voice.synthesize(line))
     else:
+        lock = open(os.path.join(HERE, ".running"), "w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            sys.exit("He is already running. Look for the bubbles in the menu bar.")
         signal.signal(signal.SIGINT, signal.SIG_DFL)
         bubble = Bubble.alloc().init()
         bubble.setup(config)

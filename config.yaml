@@ -21,6 +21,10 @@ voice:
   output_format: mp3_44100_128
   volume: 0.7                         # 0 to 1
 
+# Show what he says in a speech balloon. false = voice only. If the voice is also
+# off or muted, he still floats and plays but says nothing.
+text_bubbles: false
+
 # Lumen model that writes the lines.
 chat_model: gemma-4-31b-it
 
@@ -28,7 +32,7 @@ timing:                               # minutes
   min_gap: 4                          # never speak more often than this
   chatter_min: 10                     # with nothing going on, pipe up after a
   chatter_max: 25                     #   random wait in this range
-  snooze: 30                          # how long a pop lasts
+  snooze: 5                           # how long a pop lasts
   long_haul: 60                       # same app this long = suggest a break
 
 # Press this in any app to make it do something. While the bubble is running, no
@@ -36,22 +40,41 @@ timing:                               # minutes
 # try: ctrl+cmd+b, option+cmd+b. Empty = no shortcut.
 hotkey: cmd+b
 
+# Hold this and speak to talk to him; let go when finished. A quick tap opens a
+# window for typing instead. The microphone is on only while you hold it.
+talk_hotkey: ctrl+cmd+b
+
 floating:                             # silent wandering around the screen
   enabled: true
   every: [8, 20]                      # minutes between floats, picked at random
   seconds: 45                         # how long each one lasts
   rest_on_screen: false               # false = hide, appearing only to float or talk
-  chase_chance: 0.35                  # how often an outing hunts the mouse pointer
+  chase_chance: 0.25                  # how often an outing hunts the mouse pointer
                                       #   instead; 0 = never
   chase_seconds: 15                   # how long before he gives up
-  split_chance: 0.2                   # how often he bursts into little bubbles
+  split_chance: 0.15                  # how often he bursts into little bubbles
                                       #   instead; 0 = never
   split_count: 7                      # how many bubbles, counting him (2 to 13)
   split_seconds: 25                   # how long before they rejoin
-  lick_chance: 0.2                    # how often he licks the screen instead;
-                                      #   0 = never. Whatever is left over from
-                                      #   the three chances is a plain float
+  lick_chance: 0.15                   # how often he licks the screen instead;
+                                      #   0 = never
   smear_seconds: 45                   # how long the mess stays unless you wipe it
+  perch_chance: 0.2                   # how often he sits on your window instead
+  perch_seconds: 40
+  hide_chance: 0.1                    # how often he plays hide and seek instead.
+                                      #   Whatever is left over from these chances
+                                      #   is a plain float
+
+play:
+  petting: true                       # rub him with the pointer
+  come_for_files: 0.5                 # how often he turns up when you drag a file
+  nap: true                           # doze after you've been away 5 minutes
+  react_to_mac: true                  # charger, volume, screens, drives, dark mode
+
+calendar:                             # needs permission; see README
+  enabled: true
+  minutes_before: 5                   # event titles go to Lumen, except ones that
+                                      #   contain a private word from below
 
 quiet:
   when_mic_in_use: true               # stay silent during calls and recording
@@ -68,6 +91,7 @@ senses:                               # set any to false to turn it off
   special_days: true                  # holidays and odd days such as Pi Day
   sky: true                           # moon phase, sunrise and sunset
   pointer: true                       # whether the pointer is still, moving or frantic
+  typing: true                        # how fast you type, never what
   song: true                          # what Music or Spotify is playing
   computer: true                      # open app count, days since restart
   app_visits: true                    # how often you open each app, kept a week

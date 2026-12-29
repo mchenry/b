@@ -5,3 +5,6 @@ pyobjc-framework-Cocoa
 pyobjc-framework-Quartz
 pyobjc-framework-ApplicationServices
 pyobjc-framework-CoreLocation
+pyobjc-framework-EventKit
+sounddevice
+numpy

@@ -1,6 +1,6 @@
-"""One system-wide keyboard shortcut (Carbon hot key; needs no permission).
+"""System-wide keyboard shortcuts (Carbon hot keys; they need no permission).
 
-macOS hands us only this combination, never any other keystroke. While it is
+macOS hands us only these combinations, never any other keystroke. While one is
 registered, other apps do not receive it."""
 import ctypes
 from ctypes import POINTER, byref, c_int32, c_uint32, c_ulong, c_void_p
@@ -23,41 +23,64 @@ def parse(combo):
     return KEYS[key], mask
 
 
-class _EventType(ctypes.Structure):
+class EventType(ctypes.Structure):
     _fields_ = [("kind_class", c_uint32), ("kind", c_uint32)]
 
 
-class _HotKeyID(ctypes.Structure):
+class HotKeyID(ctypes.Structure):
     _fields_ = [("signature", c_uint32), ("id", c_uint32)]
 
 
 _Handler = ctypes.CFUNCTYPE(c_int32, c_void_p, c_void_p, c_void_p)
-KEYBOARD, PRESSED = int.from_bytes(b"keyb", "big"), 5
 
 
-class HotKey:
-    """Keep a reference to this object for as long as the shortcut should live."""
+def four(code):
+    return int.from_bytes(code, "big")
 
-    def __init__(self, combo, action):
-        code, mask = parse(combo)
+
+KEYBOARD, PRESSED, RELEASED = four(b"keyb"), 5, 6
+DIRECT, HOTKEY_ID = four(b"----"), four(b"hkid")
+
+
+class HotKeys:
+    """All of the bubble's shortcuts. Keep a reference for as long as they live."""
+
+    def __init__(self):
+        self.actions = {}                            # id -> (press, release)
         self.carbon = lib = ctypes.CDLL(
             "/System/Library/Frameworks/Carbon.framework/Carbon")
         lib.GetApplicationEventTarget.restype = c_void_p
         lib.InstallEventHandler.argtypes = [
-            c_void_p, _Handler, c_ulong, POINTER(_EventType), c_void_p, c_void_p]
+            c_void_p, _Handler, c_ulong, POINTER(EventType), c_void_p, c_void_p]
         lib.RegisterEventHotKey.argtypes = [
-            c_uint32, c_uint32, _HotKeyID, c_void_p, c_uint32, POINTER(c_void_p)]
+            c_uint32, c_uint32, HotKeyID, c_void_p, c_uint32, POINTER(c_void_p)]
+        lib.GetEventParameter.argtypes = [
+            c_void_p, c_uint32, c_uint32, c_void_p, c_ulong, c_void_p, c_void_p]
+        lib.GetEventKind.argtypes = [c_void_p]
+        lib.GetEventKind.restype = c_uint32
+        self.handler = _Handler(self._happened)      # must not be collected
+        self.target = lib.GetApplicationEventTarget()
+        kinds = (EventType * 2)(EventType(KEYBOARD, PRESSED),
+                                EventType(KEYBOARD, RELEASED))
+        if lib.InstallEventHandler(self.target, self.handler, 2, kinds, None, None):
+            raise OSError("macOS refused to listen for shortcuts")
 
-        def pressed(_next, _event, _data):
+    def _happened(self, _next, event, _data):
+        which = HotKeyID()
+        self.carbon.GetEventParameter(event, DIRECT, HOTKEY_ID, None,
+                                      ctypes.sizeof(which), None, byref(which))
+        press, release = self.actions.get(which.id, (None, None))
+        action = press if self.carbon.GetEventKind(event) == PRESSED else release
+        if action:
             action()
-            return 0
-        self.handler = _Handler(pressed)             # must not be collected
-        self.target, self.ref = lib.GetApplicationEventTarget(), c_void_p()
-        err = lib.InstallEventHandler(
-            self.target, self.handler, 1, byref(_EventType(KEYBOARD, PRESSED)),
-            None, None)
-        err = err or lib.RegisterEventHotKey(
-            code, mask, _HotKeyID(int.from_bytes(b"bubl", "big"), 1),
-            self.target, 0, byref(self.ref))
+        return 0
+
+    def add(self, combo, press, release=None):
+        code, mask = parse(combo)
+        number, ref = len(self.actions) + 1, c_void_p()
+        err = self.carbon.RegisterEventHotKey(
+            code, mask, HotKeyID(four(b"bubl"), number), self.target, 0, byref(ref))
         if err:
             raise OSError(f"macOS refused the shortcut {combo} (error {err})")
+        self.actions[number] = press, release
+        return number

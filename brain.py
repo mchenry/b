@@ -32,7 +32,32 @@ EVENTS = {
     "licked": "You are licking the person's screen all over and leaving slobbery smears on it.",
     "wiped": "You had licked the screen, and the person just wiped off your smears with the mouse pointer.",
     "rejoined": "Your small copies have merged back into one of you, but the person popped {detail} of them first.",
+    "fed": "The person just fed you a file called {detail}. You only pretended to eat it; the file is fine. You are chewing.",
+    "petted": "The person is stroking you gently with the mouse pointer and you love it.",
+    "tickled": "The person is tickling you with the mouse pointer and you cannot cope.",
+    "thrown": "The person threw you across the screen and you bounced {detail} times.",
+    "fell": "You were sitting on top of a window and it vanished, so you fell off.",
+    "found": "You were playing hide and seek at the edge of the screen and the person found you.",
+    "hide_won": "You were playing hide and seek at the edge of the screen and nobody caught you.",
+    "startled": "You were fast asleep and the person came back and woke you.",
+    "typing_frenzy": "The person is typing extremely fast. You cannot see what they type.",
+    "mac_woke": "The computer just woke up from sleep.",
+    "plugged_in": "The charger was just plugged in.",
+    "unplugged": "The charger was just unplugged.",
+    "screen_added": "A second screen was just connected, so your world got bigger.",
+    "screen_removed": "A screen was just disconnected, so part of your world is gone.",
+    "sound_moved": "Sound now comes out of {detail}.",
+    "disk_added": "A disk or drive was just connected.",
+    "went_dark": "The computer just switched to dark mode.",
+    "went_light": "The computer just switched to light mode.",
+    "volume_up": "The person turned the volume up a lot.",
+    "volume_down": "The person turned the volume down a lot.",
+    "meeting_soon": "The person's calendar says something is about to start: {detail}.",
+    "reminder_set": "The person asked you for a reminder and you have written it down: {detail}.",
+    "reminder_due": "It is time for the reminder the person asked for: {detail}.",
 }
+# These carry a message that has to get through.
+NOTICES = {"meeting_soon", "reminder_set", "reminder_due"}
 
 
 # Kinds of nonsense: name -> (fact it needs or None, instructions).
@@ -54,7 +79,10 @@ FORMATS = {
     "rumour": (None, "Pass on gossip about the moon, the sun, the clock or the battery."),
     "pointer": ("mouse_pointer", "Talk about the mouse pointer as a small creature you "
                                  "long to eat, befriend, or both."),
-    # Needs a fact that never exists, so only the split events use it.
+    # These need facts that never exist, so only their own events use them.
+    "moment": ("(event only)", "React to what just happened to you or the computer. "
+               "Make that the whole joke."),
+    "notice": ("(event only)", ""),
     "mess": ("(licking events only)", "Talk about your licking as an artist, food critic "
              "or cleaner would. Just this once you may say what it tastes like."),
     "crowd": ("(split events only)", "Talk about being several of yourself at once."),
@@ -65,6 +93,12 @@ FORMATS = {
 EVENT_FORMATS = {"pointer_caught": "pointer", "pointer_escaped": "pointer",
                  "split": "crowd", "rejoined": "crowd",
                  "licked": "mess", "wiped": "mess"}
+EVENT_FORMATS.update({event: "moment" for event in (
+    "fed", "petted", "tickled", "thrown", "fell", "found", "hide_won", "startled",
+    "typing_frenzy", "mac_woke", "plugged_in", "unplugged", "screen_added",
+    "screen_removed", "sound_moved", "disk_added", "went_dark", "went_light",
+    "volume_up", "volume_down")})
+EVENT_FORMATS.update({event: "notice" for event in NOTICES})
 APP_FORMATS = {"reaction", "review", "nature_film", "useful"}
 VOICE_TAGS = ["excited", "whispers", "giggles", "gasps", "deadpan", "mischievously",
               "dreamily", "proudly", "conspiratorially", "delighted", "sighs",
@@ -146,7 +180,7 @@ class Triggers:
         self.was_away = False
         self.last_app = None
         self.hauled = None
-        self.battery_warned = False
+        self.battery_warned = self.frenzied = False
 
     def quiet_hour(self, hour):
         if len(self.hours) != 2:
@@ -197,6 +231,11 @@ class Triggers:
             return "long_haul", None
         if facts.get("app_switches_last_2_min", 0) >= 10:
             return "flapping", None
+        if facts.get("typing") != "furiously":
+            self.frenzied = False
+        elif not self.frenzied:
+            self.frenzied = True
+            return "typing_frenzy", None
         if app and last and app != last and random.random() < 0.25:
             return "new_app", None
         if now >= self.next_chatter:
@@ -275,6 +314,10 @@ class Writer:
         if form == "useful":
             parts.append("Goal: stay in character, but include one small, genuinely "
                          "sensible suggestion that fits the facts.")
+        elif form == "notice":
+            parts.append("Goal: deliver this message with far too much drama. What it is "
+                         "about and any time must be said clearly and correctly, even if "
+                         "that means saying a name or number.")
         else:
             parts.append("Goal: be purely absurd and give no real advice. "
                          + FORMATS[form][1])
@@ -323,7 +366,7 @@ class Writer:
 
     def write(self, event, facts, detail=None, mode=None, form=None):
         if form is None:
-            own = self.pick_own_line(event)
+            own = None if event in NOTICES else self.pick_own_line(event)
             if own:
                 self.memory.add_line(own, "own_line")
                 return own
@@ -339,5 +382,39 @@ class Writer:
         line = tidy(spoken)
         if not line:
             raise RuntimeError("the model returned an empty line")
+        if event in NOTICES and detail:
+            subject = detail.split(", ")[0]
+            core = re.sub(r"^(the|a|an|my) ", "", subject.lower())
+            if core not in line.lower():
+                line += f" I mean: {subject}."         # the message must get through
         self.memory.add_line(line, form, note)
         return line
+
+    def reply(self, words, facts, history=()):
+        """Answer something the person said. `history` is [(them, you), ...]."""
+        messages = [{"role": "system", "content": self.system_prompt()}]
+        for them, you in list(history)[-6:]:
+            messages += [{"role": "user", "content": them},
+                         {"role": "assistant", "content": you}]
+        some = {k: facts[k] for k in ("app", "time", "weather", "battery") if k in facts}
+        messages.append({"role": "user", "content": (
+            f"The person says to you: {words}\n\n"
+            f"Desktop facts, if they help: {json.dumps(some, ensure_ascii=False)}\n"
+            f"Your mood is {self.memory.life()['mood']}.\n"
+            "Answer them directly and ridiculously, in 40 words or fewer, starting with "
+            "a voice tag. If they asked something real, the true answer has to be in "
+            "there somewhere; if you don't know it, admit that absurdly.")})
+        reply = self.client.chat.completions.create(
+            model=self.config.get("chat_model", "gemma-4-31b-it"), temperature=1.0,
+            max_tokens=2000, messages=messages)
+        line = tidy(split_note(reply.choices[0].message.content)[0])
+        if not line:
+            raise RuntimeError("the model returned an empty line")
+        self.memory.add_line(line, "reply")
+        return line
+
+    def transcribe(self, recording):
+        """The words in a wav file (docent's speech model)."""
+        return self.client.audio.transcriptions.create(
+            model=self.config.get("speech_model", "granite-speech-4.1-2b-plus"),
+            file=recording).text.strip()

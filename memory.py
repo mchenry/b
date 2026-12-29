@@ -50,7 +50,7 @@ class Memory:
 
     def _defaults(self):
         for key, empty in (("lines", []), ("notes", []), ("formats", []),
-                           ("visits", {}), ("life", {})):
+                           ("visits", {}), ("life", {}), ("reminders", [])):
             self.data.setdefault(key, empty)
         self.last_seen = {}
 
@@ -66,8 +66,28 @@ class Memory:
 
     def forget(self):
         with self.lock:
-            self.data = {}
+            self.data = {"reminders": self.data["reminders"]}   # still wanted
             self._defaults()
+            self.save()
+
+    # -- reminders --
+    def remind(self, when, what):
+        with self.lock:
+            self.data["reminders"].append({"when": when, "what": what})
+            self.save()
+
+    def due_reminder(self, now=None):
+        """The earliest reminder whose time has come, or None."""
+        now = time.time() if now is None else now
+        with self.lock:
+            due = [r for r in self.data["reminders"] if r["when"] <= now]
+            return min(due, key=lambda r: r["when"]) if due else None
+
+    def drop_reminder(self, reminder=None):
+        """Remove one reminder, or all of them."""
+        with self.lock:
+            self.data["reminders"] = [] if reminder is None else [
+                r for r in self.data["reminders"] if r != reminder]
             self.save()
 
     # -- apps opened --
@@ -150,6 +170,10 @@ class Memory:
         out = [f"Mood: {life['mood']}", f"Hobby: {life['hobby']}",
                f"Nemesis: {life['nemesis']}", "", "Notes:"]
         out += [f"• {n}" for n in notes or ["none yet"]]
+        if self.data["reminders"]:
+            out += ["", "Reminders:"] + [
+                f"• {time.strftime('%a %-I:%M %p', time.localtime(r['when']))}: {r['what']}"
+                for r in sorted(self.data["reminders"], key=lambda r: r["when"])]
         if today:
             ranked = sorted(today.items(), key=lambda i: -i[1])
             out += ["", "Apps opened today: "
