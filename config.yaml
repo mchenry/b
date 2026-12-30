@@ -49,19 +49,21 @@ floating:                             # silent wandering around the screen
   every: [8, 20]                      # minutes between floats, picked at random
   seconds: 45                         # how long each one lasts
   rest_on_screen: false               # false = hide, appearing only to float or talk
-  chase_chance: 0.25                  # how often an outing hunts the mouse pointer
+  chase_chance: 0.2                   # how often an outing hunts the mouse pointer
                                       #   instead; 0 = never
   chase_seconds: 15                   # how long before he gives up
-  split_chance: 0.15                  # how often he bursts into little bubbles
+  split_chance: 0.1                   # how often he bursts into little bubbles
                                       #   instead; 0 = never
   split_count: 7                      # how many bubbles, counting him (2 to 13)
   split_seconds: 25                   # how long before they rejoin
-  lick_chance: 0.15                   # how often he licks the screen instead;
+  lick_chance: 0.1                    # how often he licks the screen instead;
                                       #   0 = never
   smear_seconds: 45                   # how long the mess stays unless you wipe it
-  perch_chance: 0.2                   # how often he sits on your window instead
+  perch_chance: 0.15                  # how often he sits on your window instead
   perch_seconds: 40
-  hide_chance: 0.1                    # how often he plays hide and seek instead.
+  hide_chance: 0.1                    # how often he plays hide and seek instead
+  impression_chance: 0.2              # how often he does an impression instead; the
+                                      #   cast is in impressions.yaml.
                                       #   Whatever is left over from these chances
                                       #   is a plain float
 

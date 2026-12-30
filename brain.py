@@ -3,11 +3,14 @@ import json
 import os
 import random
 import re
+import sys
 import time
 from datetime import datetime
 
+import yaml
 from openai import OpenAI
 
+from costumes import COSTUMES
 from memory import Memory
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -39,6 +42,7 @@ EVENTS = {
     "fell": "You were sitting on top of a window and it vanished, so you fell off.",
     "found": "You were playing hide and seek at the edge of the screen and the person found you.",
     "hide_won": "You were playing hide and seek at the edge of the screen and nobody caught you.",
+    "unmasked": "You were disguised as {detail}, doing an impression, and the person clicked you and knocked the disguise off.",
     "startled": "You were fast asleep and the person came back and woke you.",
     "typing_frenzy": "The person is typing extremely fast. You cannot see what they type.",
     "mac_woke": "The computer just woke up from sleep.",
@@ -94,12 +98,20 @@ EVENT_FORMATS = {"pointer_caught": "pointer", "pointer_escaped": "pointer",
                  "split": "crowd", "rejoined": "crowd",
                  "licked": "mess", "wiped": "mess"}
 EVENT_FORMATS.update({event: "moment" for event in (
-    "fed", "petted", "tickled", "thrown", "fell", "found", "hide_won", "startled",
+    "fed", "petted", "tickled", "thrown", "fell", "found", "hide_won", "startled", "unmasked",
     "typing_frenzy", "mac_woke", "plugged_in", "unplugged", "screen_added",
     "screen_removed", "sound_moved", "disk_added", "went_dark", "went_light",
     "volume_up", "volume_down")})
 EVENT_FORMATS.update({event: "notice" for event in NOTICES})
 APP_FORMATS = {"reaction", "review", "nature_film", "useful"}
+IMPRESSIONS = {
+    "straight": "Say that line exactly, word for word, then add one short sentence of "
+                "your own that gives you away as a toothy bubble.",
+    "mangled": "Get that line badly but recognizably wrong, as if you half remember it, "
+               "and be proud of it.",
+    "applied": "Bend that line so it is about something in the desktop facts, still "
+               "recognizable, as if they had been talking about that all along.",
+}
 VOICE_TAGS = ["excited", "whispers", "giggles", "gasps", "deadpan", "mischievously",
               "dreamily", "proudly", "conspiratorially", "delighted", "sighs",
               "bursting with joy", "very seriously", "cackles"]
@@ -145,6 +157,27 @@ def own_lines(event):
         elif event in ("chatter", "poked", "hello"):
             general.append(line)
     return fitting, general
+
+
+def read_cast():
+    """The people in impressions.yaml, leaving out any entry that can't be used."""
+    path, cast = os.path.join(HERE, "impressions.yaml"), []
+    if not os.path.exists(path):
+        return cast
+    try:
+        with open(path, encoding="utf-8") as f:
+            entries = yaml.safe_load(f) or []
+    except yaml.YAMLError as e:
+        print(f"impressions.yaml: {e}", file=sys.stderr)
+        return cast
+    for r in entries if isinstance(entries, list) else []:
+        good = (isinstance(r, dict) and r.get("who") and r.get("lines")
+                and isinstance(r["lines"], list) and r.get("costume") in COSTUMES)
+        if good:
+            cast.append({**r, "who": str(r["who"]), "lines": [str(s) for s in r["lines"]]})
+        else:
+            print(f"impressions.yaml: skipped {r!r:.80}", file=sys.stderr)
+    return cast
 
 
 def split_note(text):
@@ -243,6 +276,10 @@ class Triggers:
         return None
 
 
+def letters(text):
+    return re.sub(r"[^a-z]", "", text.lower())
+
+
 def tidy(text):
     """Keep only the spoken line from a model reply."""
     text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S)
@@ -259,6 +296,7 @@ class Writer:
                              api_key=read_key("LUMEN_API_KEY", "lumen_key.txt"))
         with open(os.path.join(HERE, "persona.md"), encoding="utf-8") as f:
             self.persona = f.read().replace("{name}", config.get("name", "Blorp"))
+        self.cast, self.waiting = read_cast(), []      # who hasn't had a turn yet
 
     def pick_mode(self, event):
         if event in USEFUL_EVENTS:
@@ -388,6 +426,48 @@ class Writer:
             if core not in line.lower():
                 line += f" I mean: {subject}."         # the message must get through
         self.memory.add_line(line, form, note)
+        return line
+
+    def pick_role(self):
+        """Somebody to impersonate; everyone gets a turn before anyone repeats."""
+        if not self.waiting:
+            self.waiting = random.sample(self.cast, len(self.cast))
+        return self.waiting.pop() if self.waiting else None
+
+    def impress(self, role, facts, style=None):
+        """A line in disguise: the famous words straight, mangled, or bent to fit
+        whatever is going on."""
+        style = style or random.choices(list(IMPRESSIONS), (4, 3, 3))[0]
+        quote, tag = random.choice(role["lines"]), f"[{role.get('voice') or 'grandly'}]"
+        some = {k: facts[k] for k in ("app", "time", "weather", "battery") if k in facts}
+        prompt = (
+            f"You have put on a terrible disguise and are pretending to be {role['who']}. "
+            "You are certain nobody can tell. Their famous line is:\n"
+            f"{quote}\n\n{IMPRESSIONS[style]}\n\n"
+            f"How they talk: {role.get('manner', 'grandly')}. This is a performance, so "
+            "the rule against quoting does not apply to that one line. Quote nothing "
+            "else they said, and be silly rather than unkind about them.\n"
+            f"Begin with {tag}. 30 words at most.\n"
+            f"Desktop facts: {json.dumps(some, ensure_ascii=False)}")
+        plain = f"{tag} {quote}"
+        try:                                           # he is on stage, so be quick
+            reply = self.client.with_options(
+                timeout=12, max_retries=0).chat.completions.create(
+                model=self.config.get("chat_model", "gemma-4-31b-it"), temperature=1.0,
+                max_tokens=2000,
+                messages=[{"role": "system", "content": self.system_prompt()},
+                          {"role": "user", "content": prompt}])
+            line = tidy(split_note(reply.choices[0].message.content)[0])
+        except Exception as e:
+            print(f"impression failed, using the famous line: {e}", file=sys.stderr)
+            line = ""
+        if not line:
+            line = plain
+        elif not line.startswith(tag):                 # the accent is half the joke
+            line = f"{tag} " + re.sub(r"^\[[^\]]*\]\s*", "", line)
+        if style == "straight" and letters(quote) not in letters(line):
+            line = plain                               # "exactly" has to mean it
+        self.memory.add_line(line, "impression")
         return line
 
     def reply(self, words, facts, history=()):

@@ -30,6 +30,9 @@ It also licks the screen. The smears are only a picture on top, so you can click
 through them. Rub them with the pointer to wipe them off, choose Wipe the screen
 clean in the menu, or wait for them to fade.
 
+Now and then he slides in wearing a dreadful disguise and does an impression. Click
+him to knock the disguise off. Click again to pop him.
+
 ## Playing with him
 
 - **Feed him:** drag a file onto him. When you drag a file he often turns up with his
@@ -107,6 +110,7 @@ Privacy & Security > Location Services. Or set a city instead.
 - `persona.md`: personality
 - `examples.md`: sample lines that set its comic rhythm
 - `my_lines.md`: your own lines, spoken word for word, now and then or on cue
+- `impressions.yaml`: who he impersonates, their costumes and famous lines
 - `FORMATS` in `brain.py`: the kinds of remark
 - Keys: `LUMEN_API_KEY` and `ELEVENLABS_API_KEY`, or `lumen_key.txt` and
   `elevenlabs_key.txt` here or in `../docent`

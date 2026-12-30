@@ -37,6 +37,7 @@ from Foundation import (
 from PyObjCTools import AppHelper
 
 from brain import EVENTS, HERE, Triggers, Writer
+from costumes import BEHIND, OVER, UNDER, color, oval, wear
 from drift import Chase, Drift, Lick
 from happenings import Diary, MacWatcher, screen_kept_awake
 from hotkey import HotKeys
@@ -54,15 +55,6 @@ LICK_LEAN = 11                               # he holds this tilt while licking
 TONGUE = 60                                  # reach of the tongue from his centre
 TIP_X = CX + TONGUE * math.sin(math.radians(LICK_LEAN))
 TIP_Y = CY - TONGUE * math.cos(math.radians(LICK_LEAN))
-
-
-def color(r, g, b, a=1.0):
-    return NSColor.colorWithSRGBRed_green_blue_alpha_(r / 255, g / 255, b / 255, a)
-
-
-def oval(x, y, rx, ry):
-    return NSBezierPath.bezierPathWithOvalInRect_(
-        NSMakeRect(x - rx, y - ry, rx * 2, ry * 2))
 
 
 class BubbleView(NSView):
@@ -89,6 +81,8 @@ class BubbleView(NSView):
             self.bliss = 0.0                 # seconds of happy closed eyes left
             self.force_text = False          # a message that must be seen
             self.path = []                   # recent (time, x, y) while dragged
+            self.costume = None              # the disguise he has on
+            self.lost, self.lost_for = None, 0.0     # one flying off, and since when
         return self
 
     def drawRect_(self, _):
@@ -118,18 +112,41 @@ class BubbleView(NSView):
         turn.scaleBy_(self.scale)
         turn.rotateByDegrees_(lean)
         turn.concat()
+        wear(BEHIND, self.costume, self.t, jaw)
         self.draw_body(R + jiggle, R - jiggle, jaw)
         self.draw_mouth(jaw)
+        wear(UNDER, self.costume, self.t, jaw)
         if self.tongue > 0.05:
             self.draw_tongue()
         self.draw_eyes()
+        wear(OVER, self.costume, self.t, jaw)
         NSGraphicsContext.restoreGraphicsState()
+        if self.lost:
+            self.draw_lost_costume(x, y)
         if self.dozing:
             self.draw_snores(x, y)
         if self.listening:
             self.draw_listening(x, y)
         if self.text and (self.show_text or self.force_text):
             self.draw_balloon()
+
+    @objc.python_method
+    def draw_lost_costume(self, x, y):
+        """The disguise tumbling up, over and away."""
+        p = self.lost_for
+        NSGraphicsContext.saveGraphicsState()
+        turn = NSAffineTransform.transform()
+        turn.translateXBy_yBy_(x - 110 * p, y + 210 * p - 230 * p * p)
+        turn.rotateByDegrees_(200 * p)
+        turn.scaleBy_(1 - 0.5 * p)
+        turn.concat()
+        for layer in (BEHIND, UNDER, OVER):
+            wear(layer, self.lost, self.t, 0)
+        NSGraphicsContext.restoreGraphicsState()
+
+    @objc.python_method
+    def lose_costume(self):
+        self.lost, self.lost_for, self.costume = self.costume, 0.0, None
 
     @objc.python_method
     def draw_snores(self, x, y):
@@ -276,6 +293,8 @@ class BubbleView(NSView):
             NSMakeSize(limit, 150), NSStringDrawingUsesLineFragmentOrigin).size
         w, h = math.ceil(size.width) + 28, min(170, math.ceil(size.height) + 20)
         x, y = WIDTH - w - 6, 150 - R * (1 - self.scale)
+        if self.costume:                               # clear of the hat
+            y = min(y + 32, HEIGHT - h - 4)
         balloon = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
             NSMakeRect(x, y, w, h), 14, 14)
         tail = NSBezierPath.bezierPath()
@@ -465,6 +484,9 @@ class Bubble(NSObject):
         self.lick, self.smear, self.smears = None, None, []
         self.summoned_until = 0
         self.game = None                               # Throw, Perch or Peek
+        self.act = None                                # when his impression ends
+        self.role = self.unmasked = None               # who he is; who he just was
+        self.unsaid = None                             # the role he has yet to perform
         self.petting, self.petted_at = Petting(), 0
         self.begging, self.begging_until = False, 0    # wants the file being dragged
         self.button_down, self.drag_count = False, 0
@@ -522,6 +544,7 @@ class Bubble(NSObject):
         add("Sit on a window", "perch:")
         add("Hide and seek", "hide:")
         add("Come and be fed", "snack:")
+        add("Do an impression", "perform:")
         add("Wipe the screen clean", "clean:")
         self.snooze_item = add("Pop (snooze)", "snooze:")
         self.mute_item = add("Mute voice", "mute:")
@@ -561,6 +584,7 @@ class Bubble(NSObject):
                 mini.step(1 / FPS, False)
         v.chewing = max(0.0, v.chewing - 1 / FPS)
         v.bliss = max(0.0, v.bliss - 1 / FPS)
+        self.tend_act()
         if v.pop is None and not v.drag:
             if self.game:
                 self.tend_game()
@@ -584,6 +608,7 @@ class Bubble(NSObject):
                 for mini in self.minis:
                     mini.panel.orderOut_(None)
                 self.minis = []
+                self.undress()
                 return
         if self.clear_at and time.time() > self.clear_at:
             v.text, self.clear_at = "", None
@@ -638,18 +663,21 @@ class Bubble(NSObject):
                 (f.get("split_chance", 0.2), self.start_split),
                 (f.get("lick_chance", 0.2), self.start_lick),
                 (f.get("perch_chance", 0.2), self.start_perch),
-                (f.get("hide_chance", 0.1), self.start_hide))
+                (f.get("hide_chance", 0.1), self.start_hide),
+                (f.get("impression_chance", 0.2), self.start_impression))
 
     @objc.python_method
     def occupied(self):
         return bool(self.drift or self.chase or self.lick or self.game
-                    or self.begging or self.view.listening or self.splitting())
+                    or self.act or self.begging or self.view.listening or self.splitting())
 
     # -- games: throwing, sitting on windows, hide and seek --
     @objc.python_method
     def stop_game(self):
         """End whatever he was doing by himself, so something new can start."""
         self.game, self.begging, self.begging_until = None, False, 0
+        if self.act:                                   # let him finish his line
+            self.act, self.summoned_until = None, time.time() + 10
         self.view.settled = self.view.dozing = False
         self.view.gaze, self.view.hunger = None, 0.0
 
@@ -745,8 +773,80 @@ class Bubble(NSObject):
     def clicked(self):
         if isinstance(self.game, Peek):
             self.game.find()
+        elif self.view.costume:
+            self.unmask()
         else:
             self.snooze_(None)
+
+    # -- impressions --
+    @objc.python_method
+    def start_impression(self):
+        """Slide in from the side in a disguise and perform."""
+        if self.splitting():
+            self.rejoin()
+            return
+        self.start_float()
+        self.role = role = self.writer.pick_role()
+        if not role:
+            return                                     # an empty cast: just float
+        box, v = self.roaming_box(), self.view
+        side = random.choice((-1, 1))
+        stage = random.uniform(40, min(280, box[2] - box[0]))
+        height = random.uniform(box[1], box[3])
+        self.panel.setAlphaValue_(0.0)
+        self.panel.orderOut_(None)
+        start = (box[0] - WIDTH if side < 0 else box[2] + WIDTH - 120, height)
+        self.panel.setFrameOrigin_(start)
+        self.drift = Drift(start, box, 0, (
+            box[0] + stage if side < 0 else box[2] - stage, height), speed=240)
+        v.costume, v.lost = role["costume"], None
+        self.act = time.time() + 45                    # shorter once he has spoken
+        self.unsaid = role
+
+    @objc.python_method
+    def speak_as(self, role):
+        if self.utter("impression", lambda facts: self.writer.impress(role, facts),
+                      still=lambda: self.view.costume and self.role is role):
+            return
+        self.act = time.time() + 12                    # nothing to say: just pose
+
+    @objc.python_method
+    def tend_act(self):
+        v = self.view
+        if v.lost:
+            v.lost_for += 1 / FPS
+            if v.lost_for > 1:
+                v.lost = None
+        if self.unmasked and not self.busy:
+            who, self.unmasked = self.unmasked, None
+            self.remark("unmasked", who)
+        if self.unsaid and not self.busy:              # any earlier remark is over
+            role, self.unsaid = self.unsaid, None
+            self.speak_as(role)
+        if self.act and not self.busy:
+            self.act = min(self.act, time.time() + 6)  # bask in it for a moment
+            if time.time() > self.act:
+                self.act = None
+                if self.rests():                       # otherwise he fades out in it
+                    v.lose_costume()
+                    self.come_inside()
+
+    @objc.python_method
+    def unmask(self):
+        """Clicked while disguised: the costume flies off."""
+        who = self.role["who"] if self.role else "somebody famous"
+        self.act = self.unsaid = None
+        self.view.lose_costume()
+        self.view.scale = 0.86
+        self.view.text, self.view.talking = "", False
+        self.voice.stop()                              # caught mid-sentence
+        self.summoned_until = time.time() + 12
+        self.unmasked = who
+
+    @objc.python_method
+    def undress(self):
+        self.act = self.unmasked = self.unsaid = None
+        self.view.costume = self.view.lost = None
 
     # -- petting and feeding --
     @objc.python_method
@@ -939,6 +1039,7 @@ class Bubble(NSObject):
         self.stop_chase()
         self.stop_lick()
         self.stop_game()
+        self.undress()
         self.plan_float()
         box = self.roaming_box()
         origin = self.panel.frame().origin
@@ -1106,6 +1207,7 @@ class Bubble(NSObject):
             return
         self.stop_lick()
         self.stop_game()
+        self.undress()
         self.plan_float()
         self.drift = None
         p = NSEvent.mouseLocation()
@@ -1167,7 +1269,7 @@ class Bubble(NSObject):
         """Fade in or out; only matters when it doesn't rest on screen."""
         wanted = bool(self.rests() or self.drift or self.view.text or self.view.drag
                       or self.chase or self.view.chewing or self.splitting()
-                      or self.lick or self.game or self.begging
+                      or self.lick or self.game or self.act or self.begging
                       or self.view.dozing or self.view.listening
                       or time.time() < self.summoned_until)
         alpha = self.panel.alphaValue() if self.panel.isVisible() else 0.0
@@ -1178,6 +1280,7 @@ class Bubble(NSObject):
             self.panel.setAlphaValue_(max(0.0, alpha - 1 / FPS))
             if alpha <= 1 / FPS:
                 self.panel.orderOut_(None)
+                self.undress()
 
     @objc.python_method
     def on_a_call(self):
@@ -1193,9 +1296,9 @@ class Bubble(NSObject):
                           fallback, urgent)
 
     @objc.python_method
-    def utter(self, label, compose, fallback=None, urgent=False):
+    def utter(self, label, compose, fallback=None, urgent=False, still=None):
         """Say whatever `compose(facts)` returns. Urgent things wake him, and show
-        as text if they can't be heard."""
+        as text if they can't be heard. `still()` says if it is worth saying yet."""
         silent = self.muted and not self.view.show_text
         if self.busy or (silent and not urgent):
             return False                               # busy, or no way to say it
@@ -1206,12 +1309,13 @@ class Bubble(NSObject):
             self.summoned_until = time.time() + 15
         self.triggers.spoke()
         facts = self.facts or self.senses.look()
-        threading.Thread(target=self.work, args=(label, compose, facts, fallback, urgent),
+        threading.Thread(target=self.work, args=(label, compose, facts, fallback, urgent,
+                                                 still or (lambda: True)),
                          daemon=True).start()
         return True
 
     @objc.python_method
-    def work(self, label, compose, facts, fallback, urgent):
+    def work(self, label, compose, facts, fallback, urgent, still):
         """Off the main thread: write the line, voice it, play it."""
         try:
             try:
@@ -1227,7 +1331,7 @@ class Bubble(NSObject):
                     path = self.voice.synthesize(line)
                 except Exception as e:
                     print(f"voice failed, showing text only: {e}", file=sys.stderr)
-            if self.asleep_until:                      # popped while thinking
+            if self.asleep_until or not still():       # popped while thinking
                 if path:
                     os.remove(path)
                 return
@@ -1380,6 +1484,11 @@ class Bubble(NSObject):
             self.rejoin()
         else:
             self.beg(20)
+
+    def perform_(self, _):
+        if self.asleep_until:
+            self.wake()
+        self.start_impression()
 
     def unremind_(self, _):
         self.memory.drop_reminder()
